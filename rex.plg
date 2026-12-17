@@ -1,0 +1,1318 @@
+<?xml version='1.0' standalone='yes'?>
+<!DOCTYPE PLUGIN>
+
+<PLUGIN name="rex" author="Hermes Agent" version="2.0.9" min="6.12.0" support="https://www.superlogical.com/rex/docs" launch="Utilities/Rex" pluginURL="https://raw.githubusercontent.com/ssttevee/rex-unraid-plugin/main/rex.plg">
+
+<CHANGES><![CDATA[### 2.0.9
+- Added pluginURL so the Plugins page "check for updates" works against the
+  GitHub-hosted .plg (community-apps-ready repository).
+
+### 2.0.8
+- Tailscale: the tailnet listener is now a simple toggle with an optional port
+  field (default 7297) instead of a hand-typed tailnet:// entry. The Other
+  listeners textarea takes unix/http/tailnet-serve/login-server endpoints; any
+  tailnet:// entry typed there is ignored (the toggle controls it).
+
+### 2.0.7
+- Fix: rex-icon.png installed as undecoded base64 text (broken panel icon).
+  Type="base64" must sit on the FILE element - the installer reads it from
+  there, not from INLINE.
+- All named FILE elements now carry a SHA256 child: the installer only
+  recreates an existing file when its hash differs, so without these, file
+  updates were silently skipped until the next reboot wiped /usr/local.
+
+### 2.0.6
+- Reverted the 2.0.5 in-page icon. The rex icon now appears on the Rex entry of
+  the Settings -> User Utilities page instead (page header Icon=rex-icon.png,
+  bundled as a base64 FILE element; rendered natively via process_icon's
+  PanelImg branch).
+
+### 2.0.5
+- Page: show the rex product icon (bundled from superlogical.com as a base64
+  FILE element, served at /plugins/rex/rex-icon.webp) above the page heading.
+
+### 2.0.4
+- Fix: Save & Apply, Check for updates and Update now posted their display labels
+  instead of the action keys, so the page answered "Unknown action." Action
+  buttons are now <button> elements carrying explicit action values (the theme
+  styles <button> natively, same as input[type=submit]).
+
+### 2.0.3
+- Page: action buttons (Start/Stop/Restart, Check/Update, Save & Apply) are now
+  definition-list rows in the settings grid, so they left-align with the inputs
+  instead of sitting at the page margin.
+
+### 2.0.2
+- Page rebuilt with native Unraid webGui styling: definition-list (dl/dt/dd) settings
+  rows, native form controls and submit buttons, theme color/text classes - no custom CSS.
+- Fix: Listeners row showed "Array, Array, Array" (listener objects are now rendered
+  as their endpoints).
+- Fix: the Automatic updates checkbox was missing from the settings form, so the
+  option could never be enabled from the page.
+
+### 2.0.1
+- Fix: Start/Stop/Restart/Check/Update buttons no longer trigger the "External Link" dialog (localURL class, per emhttp BodyInlineJS convention)
+
+### 2.0.0
+- Version manager: checks the rex releases API (channel: stable) on every boot
+  and install, then downloads and SHA256-verifies the latest build - or keeps
+  the installed version when automatic updates are turned off.
+- Full settings page: every rex server option is configurable from the web UI
+  (listeners, host-Tailscale tailnet integration, embedded Tailscale, limits,
+  logging, advanced). Settings persist in /boot/config/plugins/rex/rex.conf.
+- Tailscale-aware startup: a tailnet listener waits for the host's tailscaled
+  (background retry for up to 30 minutes) instead of preventing the server
+  from starting at all.
+- New rexctl helper script owns start/stop/restart/update and argument
+  building; the web page and the boot script both go through it.
+### 1.0.1
+- Initial release: native rex install, service before the array, status page.
+]]>
+</CHANGES>
+
+<!-- ====================================================================
+     rexctl - service + version-control helper.
+     Written on every boot BEFORE the install script below runs (FILE
+     elements are processed in document order), so the install script and
+     the web page can both call it.  Mode=0755 makes it executable.
+     ==================================================================== -->
+<FILE Name="/usr/local/emhttp/plugins/rex/rexctl.sh" Mode="0755">
+<INLINE><![CDATA[#!/bin/bash
+#
+# rexctl - rex service + version manager for the rex Unraid plugin.
+# Called by the plugin's boot/install script and by the Rex web page (root).
+#
+# Commands:
+#   ensure-binary [latest]   install/refresh the rex binary (version manager)
+#   conf-defaults            write the default rex.conf when none exists
+#   args                     print the server start arguments (debugging)
+#   start [boot]             start the server; "boot" honors the autostart option
+#   stop                     stop the server and cancel a pending deferred start
+#   restart
+#   status [json]
+#   version                  installed + last-known-latest versions
+#   update check|apply       live release-API check; apply installs the latest
+#   log [n]                  tail the plugin log
+#   _deferred-start          internal: wait for tailscaled, then start
+#
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+# Overridable for testing.  The REXCTL_ prefix avoids colliding with rex's
+# own environment variables (REX_RUNTIME_DIR, REX_CONFIG, REX_CLIENT, ...).
+PLUGIN_DIR="${REXCTL_PLUGIN_DIR:-/boot/config/plugins/rex}"
+BIN="${REXCTL_BIN:-/usr/local/bin/rex}"
+RUNTIME_DIR="${REXCTL_RUNTIME_DIR:-/run/user/0}"
+CONF="$PLUGIN_DIR/rex.conf"
+VERFILE="$PLUGIN_DIR/rex.version"
+LATESTFILE="$PLUGIN_DIR/rex-latest.json"
+LOG="$PLUGIN_DIR/rex.log"
+PENDING="$PLUGIN_DIR/.deferred-pending"
+API="https://blob.superlogical.com/api/releases/rex/stable"
+TS_DEFAULT_SOCK="/var/run/tailscale/tailscaled.sock"
+WAIT_TRIES=180
+WAIT_SECS=10
+
+export XDG_RUNTIME_DIR="$RUNTIME_DIR"
+
+log() {
+  echo "[rex] $*"
+  if [ -d "$PLUGIN_DIR" ]; then
+    printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG" 2>/dev/null
+    local n
+    n=$(wc -l <"$LOG" 2>/dev/null || echo 0)
+    if [ "$n" -gt 4000 ]; then
+      tail -n 2000 "$LOG" >"$LOG.tmp" 2>/dev/null && mv -f "$LOG.tmp" "$LOG"
+    fi
+  fi
+}
+
+# ---- config + release-API readers (php is guaranteed present on Unraid) --
+cfg() {   # cfg KEY [DEFAULT] -> scalar value, or array elements one per line
+  php -r '
+    $c = json_decode(@file_get_contents($argv[1]), true);
+    $k = $argv[2];
+    $v = (is_array($c) && array_key_exists($k, $c)) ? $c[$k] : (isset($argv[3]) ? $argv[3] : null);
+    if (is_bool($v))      echo $v ? "true" : "false";
+    elseif (is_array($v)) { foreach ($v as $item) echo $item, "\n"; }
+    elseif ($v === null)  echo "";
+    else                   echo $v;
+  ' "$CONF" "$1" "${2-}" 2>/dev/null
+}
+
+detect_arch() {
+  case "$(uname -m)" in
+    x86_64)        echo amd64 ;;
+    aarch64|arm64) echo arm64 ;;
+    *)             return 1 ;;
+  esac
+}
+
+fetch_api() {   # $1 = output file
+  curl -fsSL --connect-timeout 10 --max-time 25 -o "$1" "$API" 2>/dev/null
+}
+
+api_latest() {   # $1=arch $2=api-json-file -> "version\nsha256\nurl\nsize"
+  php -r '
+    $d = json_decode(@file_get_contents($argv[1]), true);
+    if (!is_array($d)) exit(1);
+    $arch = $argv[2];
+    $fn = "rex-linux-" . $arch . ".tar.gz";
+    foreach (($d["artifacts"] ?? []) as $a) {
+      if ((($a["os"] ?? "") === "linux") && (($a["arch"] ?? "") === $arch)
+          && !isset($a["libc"]) && (($a["filename"] ?? "") === $fn)) {
+        echo ($d["version"] ?? ""); echo "\n";
+        echo ($a["sha256"] ?? ""); echo "\n";
+        echo ($a["downloadUrl"] ?? ""); echo "\n";
+        echo ($a["size"] ?? "");
+        exit(0);
+      }
+    }
+    exit(1);
+  ' "$2" "$1" 2>/dev/null
+}
+
+write_latest_file() {   # $1=api-json-file $2=source
+  php -r '
+    $d = json_decode(@file_get_contents($argv[1]), true);
+    if (!is_array($d)) exit(1);
+    $out = array(
+      "version"    => (string)($d["version"] ?? ""),
+      "commit"     => (string)($d["commit"] ?? ""),
+      "checked_at" => gmdate("c"),
+      "source"     => (string)$argv[2],
+    );
+    file_put_contents($argv[3], json_encode($out, JSON_PRETTY_PRINT));
+  ' "$1" "$2" "$LATESTFILE" 2>/dev/null || true
+}
+
+installed_version() {
+  local v=""
+  if [ -f "$VERFILE" ]; then
+    v=$(head -n1 "$VERFILE" 2>/dev/null | tr -d '[:space:]')
+  fi
+  if [ -z "$v" ] && [ -x "$BIN" ]; then
+    v=$("$BIN" version 2>/dev/null | awk '/^rex /{print $2; exit}')
+  fi
+  echo "$v"
+}
+
+# ---- tarball download + install ------------------------------------------
+install_tarball() {   # $1=version $2=sha256(""=unknown) $3=url(""=cache only)
+  local target="$1" sha="$2" url="$3"
+  local arch tb tmp newv
+  arch=$(detect_arch) || { log "ERROR: unsupported architecture $(uname -m)"; return 1; }
+  mkdir -p "$PLUGIN_DIR"
+  tb="$PLUGIN_DIR/rex-linux-$arch-$target.tar.gz"
+
+  local have=0
+  if [ -f "$tb" ]; then
+    if [ -n "$sha" ]; then
+      [ "$(sha256sum "$tb" 2>/dev/null | awk '{print $1}')" = "$sha" ] && have=1
+    else
+      have=1   # cached from an earlier verified download; sha unknown now
+    fi
+  fi
+
+  if [ "$have" = 0 ]; then
+    if [ -z "$url" ]; then
+      log "ERROR: tarball not cached and no download URL for rex $target"
+      return 1
+    fi
+    log "downloading rex $target ($arch) ..."
+    rm -f "$tb.part"
+    local ok=0 i
+    for i in 1 2 3; do
+      curl -fsSL --connect-timeout 10 --max-time 180 -o "$tb.part" "$url" && { ok=1; break; }
+      log "download attempt $i failed; retrying in 3s ..."
+      sleep 3
+    done
+    if [ "$ok" != 1 ]; then
+      log "ERROR: download failed: $url"
+      rm -f "$tb.part"
+      return 1
+    fi
+    if [ -n "$sha" ]; then
+      local got
+      got=$(sha256sum "$tb.part" 2>/dev/null | awk '{print $1}')
+      if [ "$got" != "$sha" ]; then
+        log "ERROR: SHA256 mismatch for rex $target (want $sha got $got) - discarding"
+        rm -f "$tb.part"
+        return 1
+      fi
+      log "SHA256 verified"
+    fi
+    mv -f "$tb.part" "$tb"
+    log "cached: $(basename "$tb")"
+  else
+    log "using cached tarball: $(basename "$tb")"
+  fi
+
+  # Extract, sanity-check the new binary, then swap it into place.  The temp
+  # dir lives on the target filesystem so the final mv is a same-Fs rename.
+  tmp=$(mktemp -d /usr/local/bin/.rex-ctl.XXXXXX 2>/dev/null) || \
+  tmp=$(mktemp -d /tmp/rex-ctl.XXXXXX) || \
+  { log "ERROR: mktemp failed"; return 1; }
+  if ! tar xzf "$tb" -C "$tmp" || [ ! -f "$tmp/rex" ]; then
+    log "ERROR: could not extract rex from $tb"
+    rm -rf "$tmp"
+    return 1
+  fi
+  newv=$("$tmp/rex" version 2>/dev/null | awk '/^rex /{print $2; exit}')
+  if [ -z "$newv" ]; then
+    log "ERROR: extracted binary does not execute (wrong architecture or libc?)"
+    rm -rf "$tmp"
+    return 1
+  fi
+  if ! mv -f "$tmp/rex" "$BIN"; then
+    log "ERROR: could not move the binary into place ($BIN)"
+    rm -rf "$tmp"
+    return 1
+  fi
+  chmod 0755 "$BIN" 2>/dev/null
+  rm -rf "$tmp"
+  printf '%s\n' "$newv" >"$VERFILE"
+  log "installed rex $newv -> $BIN"
+
+  # Keep only the installed version's tarball in the flash cache.
+  local f
+  for f in "$PLUGIN_DIR"/rex-linux-"$arch"-*.tar.gz; do
+    [ -e "$f" ] || continue
+    [ "$f" = "$tb" ] || rm -f "$f"
+  done
+  return 0
+}
+
+# ---- version manager entry point ------------------------------------------
+ensure_entry() {   # $1 = "latest" to force, empty = follow the config option
+  local arch installed target="" sha="" url="" size=""
+  arch=$(detect_arch) || { log "ERROR: unsupported architecture $(uname -m)"; return 1; }
+  mkdir -p "$PLUGIN_DIR"
+  installed=$(installed_version)
+
+  local force="${1-}"
+  local need_api=1
+  if [ "$force" != "latest" ] && [ -x "$BIN" ] && [ -n "$installed" ]; then
+    [ "$(cfg auto_update true)" = "false" ] && need_api=0
+  fi
+
+  if [ "$need_api" = 1 ]; then
+    log "checking the release API (channel: stable) ..."
+    local apijson="$PLUGIN_DIR/.api.json"
+    if fetch_api "$apijson"; then
+      local line
+      line=$(api_latest "$arch" "$apijson") || line=""
+      if [ -n "$line" ]; then
+        { IFS= read -r target; IFS= read -r sha; IFS= read -r url; IFS= read -r size; } <<<"$line"
+        write_latest_file "$apijson" "${force:-auto}"
+        log "latest stable: ${target:-?} (installed: ${installed:-none})"
+      else
+        log "WARNING: unexpected release API response; keeping ${installed:-none}"
+      fi
+      rm -f "$apijson"
+    else
+      log "WARNING: release API unreachable (offline?); keeping ${installed:-none}"
+    fi
+  fi
+
+  if [ -z "$target" ]; then
+    target="$installed"
+    if [ -z "$target" ]; then
+      # No API answer and no binary: fall back to any cached tarball.
+      local f best=""
+      for f in "$PLUGIN_DIR"/rex-linux-"$arch"-*.tar.gz; do
+        [ -e "$f" ] || continue
+        best="${f##*/}"; best="${best#rex-linux-$arch-}"; best="${best%.tar.gz}"
+        [ -n "$best" ] && target="$best"
+      done
+      [ -n "$target" ] && log "API unavailable - using cached tarball for rex $target"
+    fi
+  fi
+
+  if [ -z "$target" ]; then
+    log "ERROR: no rex version available to install (no binary, API unreachable, no cached tarball)"
+    return 1
+  fi
+  if [ "$target" = "$installed" ] && [ -x "$BIN" ]; then
+    log "rex $installed is up to date"
+    return 0
+  fi
+  install_tarball "$target" "$sha" "$url"
+}
+
+cmd_update() {   # $1 = check|apply
+  local mode="${1-}"
+  case "$mode" in check|apply) ;; *) mode="check" ;; esac
+  local arch
+  arch=$(detect_arch) || { log "ERROR: unsupported architecture $(uname -m)"; return 1; }
+  mkdir -p "$PLUGIN_DIR"
+  local apijson="$PLUGIN_DIR/.api.json"
+  log "querying the release API ..."
+  fetch_api "$apijson" || { log "ERROR: release API unreachable: $API"; return 1; }
+  local line
+  line=$(api_latest "$arch" "$apijson") || line=""
+  if [ -z "$line" ]; then
+    log "ERROR: no linux/$arch tarball artifact in the API response"
+    rm -f "$apijson"
+    return 1
+  fi
+  local latest sha url size
+  { IFS= read -r latest; IFS= read -r sha; IFS= read -r url; IFS= read -r size; } <<<"$line"
+  write_latest_file "$apijson" "webui"
+  rm -f "$apijson"
+
+  local inst
+  inst=$(installed_version)
+  if [ "$mode" = "check" ]; then
+    if [ "$latest" = "$inst" ]; then
+      log "up to date: rex $inst"
+    else
+      log "update available: ${inst:-none} -> $latest"
+    fi
+    return 0
+  fi
+  if [ "$latest" = "$inst" ] && [ -x "$BIN" ]; then
+    log "rex $latest is already installed"
+    return 0
+  fi
+  local was_running=0
+  "$BIN" server status >/dev/null 2>&1 && was_running=1
+  if install_tarball "$latest" "$sha" "$url"; then
+    if [ "$was_running" = 1 ]; then
+      log "restarting the server on the new binary"
+      cmd_stop >/dev/null 2>&1
+      sleep 1
+      cmd_start
+    else
+      log "server is not running; the new binary takes effect on next start"
+    fi
+    return 0
+  fi
+  return 1
+}
+
+# ---- server control --------------------------------------------------------
+ARGS=()
+build_args() {
+  ARGS=()
+  local v k f
+  while IFS= read -r v; do
+    [ -n "$v" ] && ARGS+=(--extra-listen "$v")
+  done < <(cfg extra_listen)
+  v=$(cfg tailscaled_socket);    [ -n "$v" ] && ARGS+=(--tailscaled-socket "$v")
+  [ "$(cfg allow_anonymous false)" = "true" ]           && ARGS+=(--allow-anonymous)
+  [ "$(cfg tailnet_allow_identified false)" = "true" ]  && ARGS+=(--tailnet-allow-identified)
+  [ "$(cfg tailscale_allow_tailnet_members false)" = "true" ] && ARGS+=(--tailscale-allow-tailnet-members)
+  v=$(cfg socket_mode);          [ -n "$v" ] && ARGS+=(--socket-mode "$v")
+  for k in max_sessions max_blocks max_windows max_panes; do
+    v=$(cfg "$k")
+    case "$k" in
+      max_sessions) f=--max-sessions ;;
+      max_blocks)   f=--max-blocks ;;
+      max_windows)  f=--max-windows ;;
+      max_panes)    f=--max-panes ;;
+    esac
+    [ -n "$v" ] && ARGS+=("$f" "$v")
+  done
+  v=$(cfg log_format);           [ -n "$v" ] && ARGS+=(--log-format "$v")
+  v=$(cfg log_level);            [ -n "$v" ] && ARGS+=(--log-level "$v")
+  v=$(cfg log_max_size);         [ -n "$v" ] && ARGS+=(--log-max-size "$v")
+  [ "$(cfg restore_sessions true)" = "false" ] && ARGS+=(--restore=false)
+  v=$(cfg state_dir);            [ -n "$v" ] && ARGS+=(--state-dir "$v")
+  v=$(cfg config_path);          [ -n "$v" ] && ARGS+=(--config "$v")
+  while IFS= read -r v; do
+    [ -n "$v" ] && ARGS+=(--websocket-origin-pattern "$v")
+  done < <(cfg websocket_origin_patterns)
+  while IFS= read -r v; do
+    [ -n "$v" ] && ARGS+=(--block-dir "$v")
+  done < <(cfg block_dirs)
+  [ "$(cfg block_plugin_reload false)" = "true" ] && ARGS+=(--block-plugin-reload)
+  if [ "$(cfg embedded_tailscale false)" = "true" ]; then
+    ARGS+=(--tailscale)
+    v=$(cfg ts_hostname);      [ -n "$v" ] && ARGS+=(--tailscale-hostname "$v")
+    v=$(cfg ts_control_url);   [ -n "$v" ] && ARGS+=(--tailscale-control-url "$v")
+    v=$(cfg ts_auth_key_file); [ -n "$v" ] && ARGS+=(--tailscale-auth-key-file "$v")
+    while IFS= read -r v; do
+      [ -n "$v" ] && ARGS+=(--tailscale-advertise-tag "$v")
+    done < <(cfg ts_advertise_tags)
+  fi
+  while IFS= read -r v; do
+    [ -n "$v" ] && ARGS+=(--env "$v")
+  done < <(cfg env)
+}
+
+do_start() {
+  if [ ! -x "$BIN" ]; then
+    log "ERROR: $BIN is not installed - run an update first (Rex page, Update now)"
+    return 1
+  fi
+  mkdir -p "$RUNTIME_DIR"
+  chown root:root "$RUNTIME_DIR" 2>/dev/null || true
+  chmod 0700 "$RUNTIME_DIR" 2>/dev/null || true
+  if "$BIN" server status >/dev/null 2>&1; then
+    log "rex server already running"
+    return 0
+  fi
+  build_args
+  log "starting rex server: $BIN server start ${ARGS[*]-}"
+  if "$BIN" server start "${ARGS[@]-}"; then
+    sleep 1
+    if "$BIN" server status >/dev/null 2>&1; then
+      log "rex server is up (socket: $RUNTIME_DIR/rex/server.sock)"
+      rm -f "$PENDING" 2>/dev/null || true
+      return 0
+    fi
+    log "ERROR: the server did not come up after start (check the options and 'rex server logs')"
+    return 1
+  fi
+  return 1
+}
+
+needs_tailscaled() {
+  local v
+  while IFS= read -r v; do
+    case "$v" in
+      tailnet://*|tailnet-serve://*) return 0 ;;
+    esac
+  done < <(cfg extra_listen)
+  return 1
+}
+
+tailscaled_sock() {
+  local v
+  v=$(cfg tailscaled_socket)
+  if [ -n "$v" ]; then echo "$v"; else echo "$TS_DEFAULT_SOCK"; fi
+}
+
+cmd_start() {   # $1 = "boot" to honor the autostart option
+  if [ "${1-}" = "boot" ] && [ "$(cfg autostart true)" != "true" ]; then
+    log "autostart is disabled - server not started"
+    return 0
+  fi
+  if needs_tailscaled && [ ! -S "$(tailscaled_sock)" ]; then
+    log "tailnet listener configured but the tailscaled socket $(tailscaled_sock) is absent"
+    log "rex cannot bind a tailnet listener yet; retrying in the background for up to $((WAIT_TRIES * WAIT_SECS / 60)) minutes (the host Tailscale usually comes up with the array)"
+    touch "$PENDING" 2>/dev/null || true
+    # Detached on purpose: all std fds are redirected so this can never hold
+    # the plugin installer's pipe (that would delay every boot).
+    nohup "$0" _deferred-start </dev/null >>"$LOG" 2>&1 &
+    return 0
+  fi
+  do_start
+}
+
+cmd_stop() {
+  rm -f "$PENDING" 2>/dev/null || true
+  if "$BIN" server status >/dev/null 2>&1; then
+    if "$BIN" server stop >/dev/null 2>&1; then
+      log "rex server stopped"
+      return 0
+    fi
+    log "ERROR: the server did not stop cleanly"
+    return 1
+  fi
+  log "rex server is not running"
+  return 0
+}
+
+cmd_deferred_start() {
+  local i
+  for i in $(seq 1 "$WAIT_TRIES"); do
+    if [ ! -f "$PENDING" ]; then
+      log "deferred start cancelled"
+      return 0
+    fi
+    if [ "$(cfg autostart true)" != "true" ]; then
+      log "autostart disabled - deferred start cancelled"
+      rm -f "$PENDING" 2>/dev/null || true
+      return 0
+    fi
+    if [ -S "$(tailscaled_sock)" ]; then
+      log "tailscaled socket is ready (try $i) - starting rex server"
+      if do_start; then
+        rm -f "$PENDING" 2>/dev/null || true
+        return 0
+      fi
+      log "start attempt failed - retrying in ${WAIT_SECS}s"
+    fi
+    sleep "$WAIT_SECS"
+  done
+  log "giving up on the deferred start after $((WAIT_TRIES * WAIT_SECS / 60)) minutes"
+  rm -f "$PENDING" 2>/dev/null || true
+  return 0
+}
+
+cmd_status() {
+  if [ "${1-}" = "json" ]; then
+    "$BIN" server status --json 2>/dev/null
+    return $?
+  fi
+  if "$BIN" server status >/dev/null 2>&1; then
+    "$BIN" server status 2>/dev/null | head -n1
+    return 0
+  fi
+  echo "rex server is not running"
+  return 1
+}
+
+cmd_version() {
+  local inst latest=""
+  inst=$(installed_version)
+  [ -z "$inst" ] && inst="not installed"
+  if [ -f "$LATESTFILE" ]; then
+    latest=$(php -r '
+      $d = json_decode(@file_get_contents($argv[1]), true);
+      if (!is_array($d)) exit(1);
+      echo ($d["version"] ?? "?") . " (checked " . ($d["checked_at"] ?? "?") . ")";
+    ' "$LATESTFILE" 2>/dev/null)
+  fi
+  echo "installed: $inst"
+  if [ -n "$latest" ]; then
+    echo "latest known: $latest"
+  fi
+}
+
+cmd_log() {
+  local n="${1-20}"
+  if [ -f "$LOG" ]; then
+    tail -n "$n" "$LOG"
+  else
+    echo "(no log yet)"
+  fi
+}
+
+cmd_args() {
+  build_args
+  local out="$BIN server start"
+  local a
+  for a in "${ARGS[@]-}"; do
+    case "$a" in
+      *" "*|*"'"*) out="$out '$a'" ;;
+      *)           out="$out $a" ;;
+    esac
+  done
+  echo "$out"
+}
+
+conf_defaults() {
+  mkdir -p "$PLUGIN_DIR" 2>/dev/null
+  if [ -f "$CONF" ]; then
+    return 0
+  fi
+  cat >"$CONF" <<'REXCONF'
+{
+    "autostart": true,
+    "auto_update": true,
+    "restore_sessions": true,
+    "socket_mode": "0600",
+    "extra_listen": [],
+    "tailscaled_socket": "",
+    "allow_anonymous": false,
+    "tailnet_allow_identified": false,
+    "tailscale_allow_tailnet_members": false,
+    "max_sessions": 64,
+    "max_blocks": 1024,
+    "max_windows": 64,
+    "max_panes": 64,
+    "log_format": "text",
+    "log_level": "info",
+    "log_max_size": "50MiB",
+    "state_dir": "",
+    "config_path": "",
+    "websocket_origin_patterns": [],
+    "block_dirs": [],
+    "block_plugin_reload": false,
+    "embedded_tailscale": false,
+    "ts_hostname": "rex",
+    "ts_control_url": "",
+    "ts_auth_key_file": "",
+    "ts_advertise_tags": [],
+    "env": []
+}
+REXCONF
+  log "wrote default configuration: $CONF"
+}
+
+usage() {
+  cat <<'REXUSAGE'
+usage: rexctl.sh <command>
+  ensure-binary [latest]   install/refresh the rex binary (version manager)
+  conf-defaults            write the default rex.conf when none exists
+  args                     print the server start arguments
+  start [boot]             start the server; boot honors the autostart option
+  stop                     stop the server, cancel a pending deferred start
+  restart
+  status [json]
+  version                  installed + last-known-latest versions
+  update check|apply       live release check; apply installs the latest
+  log [n]                  show the last n log lines (default 20)
+REXUSAGE
+}
+
+cmd="${1-}"
+[ $# -gt 0 ] && shift
+case "$cmd" in
+  ensure-binary)  ensure_entry "$@" ;;
+  conf-defaults)  conf_defaults ;;
+  args)           cmd_args ;;
+  start)          cmd_start "${1-}" ;;
+  stop)           cmd_stop ;;
+  restart)        cmd_stop >/dev/null 2>&1; sleep 1; cmd_start ;;
+  status)         cmd_status "${1-}" ;;
+  version)        cmd_version ;;
+  update)         cmd_update "${1-}" ;;
+  log)            cmd_log "${1-}" ;;
+  _deferred-start) cmd_deferred_start ;;
+  *)              usage; exit 2 ;;
+esac
+]]>
+</INLINE>
+<SHA256>36a6ab5d9feb267b186b2d3c4559abfe0ed2b6dd1f653b9dcb1b5ba064c29a6f</SHA256>
+</FILE>
+
+<!-- ====================================================================
+     Web UI: status, controls, version manager, and settings page.
+     ==================================================================== -->
+<FILE Name="/usr/local/emhttp/plugins/rex/Rex.page" Mode="0644"><INLINE><![CDATA[Menu="Utilities"
+Icon="rex-icon.png"
+Tag="server"
+Title="Rex"
+---
+<?php
+// rex - native Unraid plugin: status / version manager / settings page.
+// php-fpm runs this as root, so it can drive rexctl.sh.
+// Layout follows the Unraid webGui conventions: definition-list settings rows
+// (dl/dt/dd, styled by default-base.css), native form controls, and the
+// green-text/red-text/orange-text color classes. No custom styling.
+$REXCTL  = '/usr/local/emhttp/plugins/rex/rexctl.sh';
+$REX     = '/usr/local/bin/rex';
+$PDIR    = '/boot/config/plugins/rex';
+$CONF    = $PDIR . '/rex.conf';
+$LATESTF = $PDIR . '/rex-latest.json';
+$TSDEF   = '/var/run/tailscale/tailscaled.sock';
+
+$ctl_ok = is_file($REXCTL);
+
+function rex_h($s){ return htmlspecialchars((string)$s, ENT_QUOTES); }
+function rex_run($c){ return trim((string)shell_exec($c . ' 2>&1')); }
+function rex_json_file($f){
+    $d = is_file($f) ? json_decode((string)file_get_contents($f), true) : null;
+    return is_array($d) ? $d : array();
+}
+function rex_lines($v){
+    $out = array();
+    foreach (preg_split('/[\r\n]+/', (string)$v) as $l) {
+        $l = trim($l);
+        if ($l !== '') $out[] = $l;
+    }
+    return $out;
+}
+function cf($conf, $k, $d = ''){
+    $v = isset($conf[$k]) ? $conf[$k] : $d;
+    if (is_array($v)) $v = implode("\n", $v);
+    return (string)$v;
+}
+function ck($conf, $k){ return !empty($conf[$k]); }
+function rax($conf, $k){
+    return isset($conf[$k]) && is_array($conf[$k]) ? implode("\n", $conf[$k]) : '';
+}
+
+$conf   = rex_json_file($CONF);
+$latest = rex_json_file($LATESTF);
+
+$ctl = function($sub) use ($REXCTL, $ctl_ok) {
+    return $ctl_ok ? rex_run(escapeshellarg($REXCTL) . ' ' . $sub) : '';
+};
+
+// == status ==
+$st      = json_decode($ctl('status json'), true);
+$running = is_array($st) && isset($st['pid']) && $st['pid'];
+$instv   = '';
+if (is_file($REX)) {
+    $instv = trim((string)shell_exec(escapeshellarg($REX) . ' version 2>/dev/null | head -n1'));
+}
+$tssock = cf($conf, 'tailscaled_socket') !== '' ? cf($conf, 'tailscaled_socket') : $TSDEF;
+$ts_ok  = file_exists($tssock);
+
+// Listeners arrive as objects (endpoint/transport/admission); render endpoints.
+$listeners_txt = '';
+if (!empty($st['listeners']) && is_array($st['listeners'])) {
+    $eps = array();
+    foreach ($st['listeners'] as $l) {
+        if (is_array($l)) {
+            $eps[] = isset($l['endpoint']) ? (string)$l['endpoint']
+                   : (isset($l['transport']) ? (string)$l['transport'] : '?');
+        } elseif (is_scalar($l)) {
+            $eps[] = (string)$l;
+        }
+    }
+    $listeners_txt = implode(', ', $eps);
+}
+
+// == actions ==
+$msg = '';
+$msgerr = false;
+$action = '';
+if (isset($_GET['action']))     { $action = strtolower(trim((string)$_GET['action'])); }
+if (isset($_POST['rex_action'])) { $action = strtolower(trim((string)$_POST['rex_action'])); }
+
+if ($action !== '' && $ctl_ok) {
+    $map = array(
+        'start'   => 'start',
+        'stop'    => 'stop',
+        'restart' => 'restart',
+        'check'   => 'update check',
+        'update'  => 'update apply',
+    );
+    if (isset($map[$action])) {
+        $msg = $ctl($map[$action]);
+    } elseif ($action === 'save') {
+        // ---- validate + persist settings, then apply ----
+        $err = array();
+        $new = array();
+        $new['autostart']  = isset($_POST['autostart']);
+        $new['auto_update'] = isset($_POST['auto_update']);
+        $new['restore_sessions'] = isset($_POST['restore_sessions']);
+
+        $sm = trim((string)($_POST['socket_mode'] ?? ''));
+        if ($sm === '') $sm = '0600';
+        if (!preg_match('#^[0-7]{3,4}$#', $sm)) $err[] = 'Socket mode must be octal, like 0600.';
+        $new['socket_mode'] = $sm;
+
+        // tailnet endpoint: generated by the toggle + port field above, never typed
+        $tp = trim((string)($_POST['tailnet_port'] ?? ''));
+        if ($tp === '') $tp = '7297';
+        $tailnet_on = isset($_POST['tailnet_enabled']);
+        if (!preg_match('/^\d{1,5}$/', $tp) || (int)$tp < 1 || (int)$tp > 65535) {
+            $err[] = 'The tailnet port must be a number between 1 and 65535.';
+            $tailnet_on = false;
+        }
+        $ep_re = '#^(unix|http|tailnet-serve|login-server)://\S+$#';
+        $eps = array();
+        foreach (rex_lines($_POST['extra_listen'] ?? '') as $e) {
+            if (preg_match('#^tailnet://#', $e)) continue;   // superseded by the toggle above
+            if (!preg_match($ep_re, $e)) $err[] = 'Invalid listener endpoint: ' . $e . ' (schemes: unix, http, tailnet-serve, login-server; the tailnet endpoint is toggled above)';
+            else $eps[] = $e;
+        }
+        if ($tailnet_on) $eps[] = "tailnet://:$tp";
+        $new['extra_listen'] = array_values($eps);
+
+        $ts = trim((string)($_POST['tailscaled_socket'] ?? ''));
+        if ($ts !== '' && preg_match('/[\x00-\x1f]/', $ts)) $err[] = 'The tailscaled socket path contains control characters.';
+        $new['tailscaled_socket'] = $ts;
+
+        foreach (array('allow_anonymous', 'tailnet_allow_identified', 'tailscale_allow_tailnet_members', 'block_plugin_reload', 'embedded_tailscale') as $b) {
+            $new[$b] = isset($_POST[$b]);
+        }
+
+        $defs = array('max_sessions' => 64, 'max_blocks' => 1024, 'max_windows' => 64, 'max_panes' => 64);
+        foreach ($defs as $k => $dv) {
+            $v = trim((string)($_POST[$k] ?? ''));
+            if ($v === '') {
+                $new[$k] = isset($conf[$k]) ? $conf[$k] : $dv;
+            } elseif (preg_match('/^\d{1,9}$/', $v)) {
+                $new[$k] = (int)$v;
+            } else {
+                $err[] = $k . ' must be 0 (no limit) or a positive integer.';
+            }
+        }
+
+        $lf = trim((string)($_POST['log_format'] ?? 'text'));
+        if (!in_array($lf, array('text', 'json'), true)) $err[] = 'Log format must be text or json.';
+        $new['log_format'] = $lf;
+        $ll = trim((string)($_POST['log_level'] ?? 'info'));
+        if (!in_array($ll, array('debug', 'info', 'warn', 'error'), true)) $err[] = 'Log level must be debug, info, warn, or error.';
+        $new['log_level'] = $ll;
+        $ls = trim((string)($_POST['log_max_size'] ?? ''));
+        if ($ls !== '' && !preg_match('/^\d{1,6}([kKmMgMtT][iI]?[bB]?)?$/', $ls)) $err[] = 'Log max size must be like 50MiB, or 0 to disable.';
+        $new['log_max_size'] = $ls;
+
+        $pathbad = '/[\x00-\x1f"\'`$]/';
+        foreach (array('state_dir', 'config_path', 'ts_auth_key_file') as $k) {
+            $v = trim((string)($_POST[$k] ?? ''));
+            if ($v !== '' && (preg_match($pathbad, $v) || strlen($v) > 4096)) $err[] = $k . ' contains invalid characters.';
+            $new[$k] = $v;
+        }
+
+        $hn = trim((string)($_POST['ts_hostname'] ?? 'rex'));
+        if (!preg_match('/^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/', $hn)) $err[] = 'The tailnet device name must be a DNS label (1-63 letters, digits, hyphens).';
+        $new['ts_hostname'] = $hn;
+        $cu = trim((string)($_POST['ts_control_url'] ?? ''));
+        if ($cu !== '' && !preg_match('#^https?://\S+#', $cu)) $err[] = 'The control URL must start with http:// or https://';
+        $new['ts_control_url'] = $cu;
+
+        $tags = rex_lines(str_replace(',', "\n", (string)($_POST['ts_advertise_tags'] ?? '')));
+        foreach ($tags as $t) {
+            if (!preg_match('/^[A-Za-z0-9-]+:[A-Za-z0-9-]+$/', $t)) $err[] = 'Invalid ACL tag: ' . $t . ' (expected tag:name)';
+        }
+        $new['ts_advertise_tags'] = array_values($tags);
+
+        $ops = rex_lines($_POST['websocket_origin_patterns'] ?? '');
+        foreach ($ops as $o) {
+            if (preg_match('/[\x00-\x20]/', $o)) $err[] = 'Invalid origin pattern: ' . $o;
+        }
+        $new['websocket_origin_patterns'] = array_values($ops);
+
+        $bd = rex_lines($_POST['block_dirs'] ?? '');
+        $new['block_dirs'] = array_values($bd);
+
+        $envs = rex_lines($_POST['env'] ?? '');
+        foreach ($envs as $e) {
+            if (!preg_match('/^[A-Za-z_][A-Za-z0-9_]*=/', $e)) $err[] = 'Invalid env entry: ' . $e . ' (expected NAME=***';
+        }
+        $new['env'] = array_values($envs);
+
+        if ($err) {
+            $msg = "Settings were NOT saved:\n- " . implode("\n- ", $err);
+            $msgerr = true;
+        } else {
+            $was_running = false;
+            $st2 = json_decode($ctl('status json'), true);
+            if (is_array($st2) && isset($st2['pid']) && $st2['pid']) $was_running = true;
+
+            $json = json_encode($new, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
+            if ($json === false) {
+                $msg = 'ERROR: could not encode the settings.';
+                $msgerr = true;
+            } else {
+                @copy($CONF, $CONF . '.bak');
+                $tmpw = $CONF . '.tmp';
+                if (file_put_contents($tmpw, $json . "\n") !== false && rename($tmpw, $CONF)) {
+                    if ($was_running) {
+                        $msg = "Settings saved - restarting the server ...\n" . $ctl('restart');
+                    } else {
+                        $msg = 'Settings saved. The server is not running; they apply on the next start.';
+                    }
+                } else {
+                    $msg = 'ERROR: could not write ' . $CONF;
+                    $msgerr = true;
+                }
+            }
+        }
+        // reload what we just wrote so the form shows current values
+        $conf = rex_json_file($CONF);
+    } else {
+        $msg = 'Unknown action.';
+        $msgerr = true;
+    }
+}
+
+$host = isset($_SERVER['HTTP_HOST']) ? preg_replace('/:\d+$/', '', $_SERVER['HTTP_HOST']) : 'this-server';
+
+// Tailnet toggle state is derived from the conf's extra_listen: the tailnet
+// endpoint is generated by the toggle above, not typed by hand.
+$v_tailnet_on   = false;
+$v_tailnet_port = '7297';
+$v_manual_eps   = array();
+foreach (is_array($conf['extra_listen'] ?? null) ? $conf['extra_listen'] : array() as $e) {
+    if (is_string($e) && preg_match('#^tailnet://:([0-9]{1,5})$#', trim($e), $m)) {
+        $v_tailnet_on   = true;
+        $v_tailnet_port = $m[1];
+        continue;
+    }
+    if (is_string($e) && trim($e) !== '') $v_manual_eps[] = trim($e);
+}
+$v_manual = implode("\n", $v_manual_eps);
+
+$v_extra   = rax($conf, 'extra_listen');
+$v_origins = rax($conf, 'websocket_origin_patterns');
+$v_tags    = rax($conf, 'ts_advertise_tags');
+$v_blocks  = rax($conf, 'block_dirs');
+$v_env     = rax($conf, 'env');
+?>
+<div>
+<p><b><?= _('Rex Server') ?></b> &mdash; <?= _('native terminal and workspace server, running as a service before the array starts') ?></p>
+<?php if ($msg !== ''): ?>
+<pre class="<?= $msgerr ? 'red-text' : '' ?>"><?= rex_h($msg) ?></pre>
+<?php endif; ?>
+<?php if (!$ctl_ok): ?>
+<pre class="red-text"><?= _('rexctl helper not found at') ?> <?= rex_h($REXCTL) ?>. <?= _('Re-install the plugin from the Plugins page.') ?></pre>
+<?php endif; ?>
+</div>
+
+<div>
+<p><b><?= _('Server') ?></b></p>
+<dl>
+<dt><?= _('Status') ?>:</dt>
+<dd><span class="<?= $running ? 'green-text' : 'red-text' ?>">&#9679; <?= $running ? _('Running') : _('Stopped') ?></span></dd>
+<?php if ($running): ?>
+<dt><?= _('Version') ?>:</dt>
+<dd><?= rex_h(isset($st['rex_version']) ? $st['rex_version'] : '?') ?></dd>
+<dt>PID</dt>
+<dd><?= rex_h(isset($st['pid']) ? $st['pid'] : '?') ?></dd>
+<dt><?= _('Socket') ?>:</dt>
+<dd><?= rex_h(isset($st['endpoint']) ? $st['endpoint'] : '?') ?></dd>
+<dt><?= _('Sessions') ?>:</dt>
+<dd><?= rex_h(isset($st['session_count']) ? 0+$st['session_count'] : 0) ?></dd>
+<dt><?= _('Started') ?>:</dt>
+<dd><?= rex_h(isset($st['started_at']) ? $st['started_at'] : '?') ?></dd>
+<dt><?= _('API revision') ?>:</dt>
+<dd><?= rex_h(isset($st['api_revision']) ? $st['api_revision'] : '?') ?></dd>
+<?php if ($listeners_txt !== ''): ?>
+<dt><?= _('Listeners') ?>:</dt>
+<dd><?= rex_h($listeners_txt) ?></dd>
+<?php endif; ?>
+<?php endif; ?>
+<dt>&nbsp;</dt>
+<dd>
+<?php if (!$running && is_file($REX)): ?>
+<span class="input-instructions"><?= _('The server is not running. Use Start below, or it will start automatically at boot (if autostart is enabled).') ?></span>
+<?php elseif (!$running): ?>
+<span class="red-text"><?= rex_h($REX) ?> <?= _('not found - use Update now below to install it') ?></span>
+<?php endif; ?>
+<form method="post" action="">
+<span class="buttons-spaced">
+<button type="submit" name="rex_action" value="start">_(Start)_</button>
+<button type="submit" name="rex_action" value="stop">_(Stop)_</button>
+<button type="submit" name="rex_action" value="restart">_(Restart)_</button>
+</span>
+</form>
+</dd>
+</dl>
+</div>
+
+<div>
+<p><b><?= _('Version') ?> (<?= _('channel') ?>: stable)</b></p>
+<dl>
+<dt><?= _('Installed') ?>:</dt>
+<dd><?= $instv !== '' ? rex_h($instv) : '<span class="input-instructions">' . _('not installed') . '</span>' ?></dd>
+<dt><?= _('Latest known') ?>:</dt>
+<dd><?php if (!empty($latest['version'])): ?><?= rex_h($latest['version']) ?> <span class="input-instructions">(<?= _('checked') ?> <?= rex_h(isset($latest['checked_at']) ? $latest['checked_at'] : '?') ?><?= isset($latest['source']) ? ', ' . rex_h($latest['source']) : '' ?>)</span><?php else: ?><span class="input-instructions"><?= _('unknown - use Check for updates') ?></span><?php endif; ?></dd>
+<dt><?= _('Automatic updates') ?>:</dt>
+<dd><?= ck($conf, 'auto_update') ? _('enabled at boot + install') : _('disabled (installed version is kept)') ?></dd>
+<dt>&nbsp;</dt>
+<dd>
+<form method="post" action="">
+<span class="buttons-spaced">
+<button type="submit" name="rex_action" value="check">_(Check for updates)_</button>
+<button type="submit" name="rex_action" value="update"
+        onclick="return confirm('<?= _('Download and install the latest rex now? The server will be restarted if it is running.') ?>');">
+_(Update now)_
+</button>
+</span>
+</form>
+<span class="input-instructions"><?= _('The plugin checks the rex releases API on every boot and installs the latest stable build (SHA256-verified). Downloads are cached in /boot/config/plugins/rex, so later boots work offline.') ?></span>
+</dd>
+</dl>
+</div>
+
+<form method="post" action="">
+<div>
+<p><b><?= _('Service') ?></b></p>
+<dl>
+<dt><?= _('Start at boot') ?>:</dt>
+<dd><label><input type="checkbox" name="autostart" value="1" <?= ck($conf,'autostart') ? 'checked' : '' ?>> <?= _('start the server automatically at boot (before the array)') ?></label></dd>
+<dt><?= _('Automatic updates') ?>:</dt>
+<dd><label><input type="checkbox" name="auto_update" value="1" <?= ck($conf,'auto_update') ? 'checked' : '' ?>> <?= _('check for and install the latest rex release at boot and on install') ?></label></dd>
+<dt><?= _('Restore sessions') ?>:</dt>
+<dd><label><input type="checkbox" name="restore_sessions" value="1" <?= ck($conf,'restore_sessions') ? 'checked' : '' ?>> <?= _('restore saved sessions on start') ?></label></dd>
+<dt><?= _('Socket mode') ?>:</dt>
+<dd><input type="text" name="socket_mode" value="<?= rex_h(cf($conf,'socket_mode','0600')) ?>" class="narrow"> <span class="input-instructions"><?= _('octal, owner and group bits, e.g. 0600') ?></span></dd>
+</dl>
+</div>
+
+<div>
+<p><b><?= _('Listeners and Tailscale') ?></b></p>
+<dl>
+<dt><?= _('Tailnet (host tailscaled)') ?>:</dt>
+<dd><label><input type="checkbox" name="tailnet_enabled" value="1" <?= $v_tailnet_on ? 'checked' : '' ?>> <?= _('serve the API on this machine\'s own Tailscale address through the host tailscaled (no separate rex device)') ?></label></dd>
+<dt><?= _('Tailnet port') ?>:</dt>
+<dd><input type="number" min="1" max="65535" name="tailnet_port" value="<?= rex_h($v_tailnet_port) ?>" class="narrow">
+<span class="input-instructions"><?= _('optional - defaults to 7297; only used when the toggle is on') ?></span></dd>
+<dt><?= _('Other listeners') ?>:</dt>
+<dd><textarea name="extra_listen" rows="3" placeholder="unix:///run/rex/server.sock"><?= rex_h($v_manual) ?></textarea>
+<span class="input-instructions"><?= _('one per line; schemes: unix, http, tailnet-serve, login-server. The tailnet:// endpoint is toggled above.') ?></span></dd>
+<dt><?= _('tailscaled socket') ?>:</dt>
+<dd><input type="text" name="tailscaled_socket" value="<?= rex_h(cf($conf,'tailscaled_socket')) ?>" placeholder="/var/run/tailscale/tailscaled.sock">
+<span class="input-instructions <?= $ts_ok ? '' : 'orange-text' ?>"><?= $ts_ok ? _('socket present') : _('socket absent - a tailnet listener will wait for it (up to 30 min at boot)') ?>: <?= rex_h($tssock) ?></span></dd>
+<dt><?= _('Access') ?>:</dt>
+<dd><label><input type="checkbox" name="tailnet_allow_identified" value="1" <?= ck($conf,'tailnet_allow_identified') ? 'checked' : '' ?>> <?= _('admit every identified caller through the host tailscaled (default: node owner only)') ?></label>
+<label><input type="checkbox" name="tailscale_allow_tailnet_members" value="1" <?= ck($conf,'tailscale_allow_tailnet_members') ? 'checked' : '' ?>> <?= _('allow any tailnet member permitted by ACLs to reach rex') ?></label>
+<label><input type="checkbox" name="allow_anonymous" value="1" <?= ck($conf,'allow_anonymous') ? 'checked' : '' ?>> <?= _('admit anonymous callers on plain TCP listeners - every connection gets full root access, use with care') ?></label></dd>
+</dl>
+</div>
+
+<div>
+<p><b><?= _('Embedded Tailscale (advanced)') ?></b></p>
+<p class="input-instructions"><?= _('runs rex own tsnet node - a separate tailnet device with its own sign-in, independent of the host tailscaled above. Leave off unless you need it.') ?></p>
+<dl>
+<dt><?= _('Embedded tsnet') ?>:</dt>
+<dd><label><input type="checkbox" name="embedded_tailscale" value="1" <?= ck($conf,'embedded_tailscale') ? 'checked' : '' ?>> <?= _('serve the API over the tailnet as an embedded tsnet node') ?></label></dd>
+<dt><?= _('Device name') ?>:</dt>
+<dd><input type="text" name="ts_hostname" value="<?= rex_h(cf($conf,'ts_hostname','rex')) ?>" class="narrow"></dd>
+<dt><?= _('Control URL') ?>:</dt>
+<dd><input type="text" name="ts_control_url" value="<?= rex_h(cf($conf,'ts_control_url')) ?>" placeholder="<?= _('empty = Tailscale SaaS (e.g. Headscale URL)') ?>"></dd>
+<dt><?= _('Auth key file') ?>:</dt>
+<dd><input type="text" name="ts_auth_key_file" value="<?= rex_h(cf($conf,'ts_auth_key_file')) ?>" placeholder="<?= _('empty = interactive sign-in') ?>"></dd>
+<dt><?= _('ACL tags') ?>:</dt>
+<dd><textarea name="ts_advertise_tags" rows="2" placeholder="tag:rex"><?= rex_h($v_tags) ?></textarea>
+<span class="input-instructions"><?= _('advertised tailnet ACL tags, one per line (tag:name)') ?></span></dd>
+</dl>
+</div>
+
+<div>
+<p><b><?= _('Limits') ?></b></p>
+<dl>
+<dt><?= _('Max sessions') ?>:</dt>
+<dd><input type="number" min="0" name="max_sessions" value="<?= rex_h(cf($conf,'max_sessions',64)) ?>" class="narrow"> <span class="input-instructions">0 = <?= _('no limit') ?></span></dd>
+<dt><?= _('Max blocks') ?>:</dt>
+<dd><input type="number" min="0" name="max_blocks" value="<?= rex_h(cf($conf,'max_blocks',1024)) ?>" class="narrow"> <span class="input-instructions"><?= _('across all sessions') ?></span></dd>
+<dt><?= _('Max windows') ?>:</dt>
+<dd><input type="number" min="0" name="max_windows" value="<?= rex_h(cf($conf,'max_windows',64)) ?>" class="narrow"> <span class="input-instructions"><?= _('per session') ?></span></dd>
+<dt><?= _('Max panes') ?>:</dt>
+<dd><input type="number" min="0" name="max_panes" value="<?= rex_h(cf($conf,'max_panes',64)) ?>" class="narrow"> <span class="input-instructions"><?= _('per window') ?></span></dd>
+</dl>
+</div>
+
+<div>
+<p><b><?= _('Logging') ?></b></p>
+<dl>
+<dt><?= _('Format') ?>:</dt>
+<dd><select name="log_format"><?= mk_option(cf($conf,'log_format','text'), 'text', 'text') ?><?= mk_option(cf($conf,'log_format','text'), 'json', 'json') ?></select></dd>
+<dt><?= _('Level') ?>:</dt>
+<dd><select name="log_level"><?php foreach (array('debug','info','warn','error') as $lv): ?><?= mk_option(cf($conf,'log_level','info'), $lv, $lv) ?><?php endforeach; ?></select></dd>
+<dt><?= _('Max log size') ?>:</dt>
+<dd><input type="text" name="log_max_size" value="<?= rex_h(cf($conf,'log_max_size','50MiB')) ?>" class="narrow"> <span class="input-instructions"><?= _('e.g. 50MiB, 0 disables rotation') ?></span></dd>
+</dl>
+</div>
+
+<div>
+<p><b><?= _('Advanced') ?></b></p>
+<dl>
+<dt><?= _('State directory') ?>:</dt>
+<dd><input type="text" name="state_dir" value="<?= rex_h(cf($conf,'state_dir')) ?>" placeholder="<?= _('empty = rex default') ?>"></dd>
+<dt><?= _('Config file') ?>:</dt>
+<dd><input type="text" name="config_path" value="<?= rex_h(cf($conf,'config_path')) ?>" placeholder="rex/init.lua (<?= _('empty = REX_CONFIG or the account default') ?>)"></dd>
+<dt><?= _('WebSocket origins') ?>:</dt>
+<dd><textarea name="websocket_origin_patterns" rows="2" placeholder="https://example.com"><?= rex_h($v_origins) ?></textarea>
+<span class="input-instructions"><?= _('allowed WebSocket origin patterns, one per line') ?></span></dd>
+<dt><?= _('Blocked plugin dirs') ?>:</dt>
+<dd><textarea name="block_dirs" rows="2"><?= rex_h($v_blocks) ?></textarea>
+<span class="input-instructions"><?= _('block plugins from these directories, one per line') ?></span></dd>
+<dt><?= _('Block reload') ?>:</dt>
+<dd><label><input type="checkbox" name="block_plugin_reload" value="1" <?= ck($conf,'block_plugin_reload') ? 'checked' : '' ?>> <?= _('reload block plugins after source changes') ?></label></dd>
+<dt><?= _('Environment') ?>:</dt>
+<dd><textarea name="env" rows="2" placeholder="NAME=***"><?= rex_h($v_env) ?></textarea>
+<span class="input-instructions"><?= _('environment variables for the server, NAME=*** per line') ?></span></dd>
+</dl>
+<?php if ($ctl_ok): ?>
+<details>
+<summary class="input-instructions"><?= _('show the exact server command these settings produce') ?></summary>
+<pre><?= rex_h($ctl('args')) ?></pre>
+</details>
+<?php endif; ?>
+</div>
+
+<div>
+<dl>
+<dt>&nbsp;</dt>
+<dd>
+<span class="buttons-spaced">
+<button type="submit" name="rex_action" value="save">_(Save &amp; Apply)_</button>
+</span>
+<span class="input-instructions"><?= _('saves to /boot/config/plugins/rex/rex.conf and restarts the server if it is running') ?></span>
+</dd>
+</dl>
+</div>
+</form>
+
+<div>
+<p><b><?= _('Connect to this server') ?></b></p>
+<p><?= _('the rex server listens on a local Unix socket and is reached over SSH (the recommended method). From another machine that has rex installed:') ?></p>
+<pre>rex hosts add unraid ssh://root@<?= rex_h($host) ?>
+rex -S unraid ls</pre>
+<?php if ($v_extra !== ''): ?>
+<p><?= _('with a tailnet listener configured, tailnet members can also reach the server directly (access depends on the Tailscale ACLs and the allow options above):') ?></p>
+<pre><?= rex_h($v_extra) ?></pre>
+<?php endif; ?>
+<p class="input-instructions"><?= _('requires SSH access to Unraid as root. A connection to the server can run anything the server (root) can, so control access carefully.') ?></p>
+</div>
+
+<?php if ($ctl_ok): ?>
+<div>
+<p><b><?= _('Recent log') ?></b></p>
+<pre><?= rex_h($ctl('log 12')) ?></pre>
+</div>
+<?php endif; ?>
+
+<div>
+<p class="input-instructions"><?= _('socket dir') ?>: /run/user/0/rex (<?= _('linger enabled for root') ?>) &nbsp;&middot;&nbsp; <?= _('settings') ?>: /boot/config/plugins/rex/rex.conf</p>
+</div>
+]]></INLINE>
+<SHA256>b9ace9aaab538b0103006ea1b1a7d902a68c590c1c632a29323960faac820753</SHA256>
+</FILE>
+
+<!-- ====================================================================
+     README (shown on the Plugins page).
+     ==================================================================== -->
+<FILE Name="/usr/local/emhttp/plugins/rex/README.md" Mode="0644"><INLINE><![CDATA[# Rex
+
+Native Unraid plugin for [Rex Server](https://www.superlogical.com/rex/docs) -
+a terminal and workspace server. Installs the rex binary directly on Unraid
+(no Docker) and runs it as a service **before the array starts**.
+
+## Version manager
+
+- On every boot (and every plugin install) the plugin queries the rex release
+  API (`https://blob.superlogical.com/api/releases/rex/stable`) and installs
+  the latest **stable** build, SHA256-verified.
+- Turn **automatic updates** off on the Rex page to keep the installed
+  version; use **Check for updates** / **Update now** to update manually.
+- Downloads are cached at `/boot/config/plugins/rex/` (one tarball per
+  installed version), so later boots work offline. Air-gapped first install:
+  pre-place `rex-linux-<arch>-<version>.tar.gz` in that directory.
+
+## The service
+
+- Runs as root; the socket is `/run/user/0/rex/server.sock` (linger is
+  enabled for root so the directory survives logouts).
+- Started from the plugin install script, which Unraid runs in
+  `/etc/rc.d/rc.local` - **before** the `go` script starts emhttpd and the
+  array.
+- Every server option is configurable on the **Rex** page (Utilities menu):
+  listeners, Tailscale integration, limits, logging, and advanced options.
+  Settings persist in `/boot/config/plugins/rex/rex.conf`.
+
+## Tailscale
+
+Two independent ways to expose the server on a tailnet:
+
+1. **Host Tailscale (recommended)** - toggle **Tailnet (host tailscaled)** on
+   the Rex page (port 7297 by default, editable). Rex then serves on this
+   machine's own Tailscale address through the host's `tailscaled` - no
+   separate rex device, no extra sign-in. Because the host's Tailscale usually
+   comes up with the array, a tailnet listener that is not ready yet is
+   retried in the background for up to 30 minutes instead of blocking the
+   server.
+2. **Embedded tsnet** - the *Embedded Tailscale* section runs rex's own
+   tailnet node (a separate device named e.g. `rex`), with optional
+   Headscale control URL, auth key, and ACL tags.
+
+By default only the tailnet node's owner is admitted; the page's allow
+options widen that per the Tailscale ACLs.
+
+## Connect to it
+
+Rex is reached over SSH (the recommended method). From another machine that
+has rex installed:
+
+    rex hosts add unraid ssh://root@<unraid-ip>
+    rex -S unraid ls
+
+Or in **Rex for Mac**: *Add Remote Host...* and enter `ssh://root@<unraid-ip>`.
+
+This requires SSH access to Unraid as root. A connection to the server can
+run anything the server (root) can, so control access carefully.
+
+## Manage it
+
+- **Web UI:** the **Rex** page (Utilities menu) - status, Start/Stop/Restart,
+  version manager, and all settings.
+- **Command line** (over SSH as root), via the plugin helper:
+
+      /usr/local/emhttp/plugins/rex/rexctl.sh status
+      /usr/local/emhttp/plugins/rex/rexctl.sh restart
+      /usr/local/emhttp/plugins/rex/rexctl.sh update check
+
+  or rex itself: `rex server status|start|stop|logs`, `rex ls`.
+
+## Notes
+
+- Session state is kept in memory and does not survive a reboot.
+- Options only apply when the server (re)starts; *Save & Apply* restarts it
+  for you when it is running.
+
+## Uninstall
+
+Remove the plugin from the Unraid Plugins page. This stops the server and
+removes the binary, the web page, the helper script, and everything under
+`/boot/config/plugins/rex/` (settings, cache, log).
+]]></INLINE>
+<SHA256>137a6aa4461d825300d51f50910cd6f73d151edd1427ee18436083b74fc58457</SHA256>
+</FILE>
+
+<!-- ====================================================================
+     Install script (the boot hook).
+     The Unraid plugin system runs this on EVERY boot from /etc/rc.d/rc.local,
+     BEFORE the 'go' script starts emhttpd and the array is started, and also
+     when the plugin is first installed from the WebUI.  It is idempotent and
+     must exit 0 on transient problems: a non-zero exit moves the .plg to
+     plugins-error/ and Unraid stops installing it on the next boot.
+     ==================================================================== -->
+<FILE Name="/usr/local/emhttp/plugins/rex/rex-icon.png" Mode="0644" Type="base64">
+<INLINE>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</INLINE>
+<SHA256>73edc36bae27831403f3fd3b430ee660742db1776e46b139d3896f388ddf9327</SHA256>
+</FILE>
+
+<FILE Run="/bin/bash">
+<INLINE><![CDATA[#!/bin/bash
+#
+# rex - native Unraid plugin: per-boot install / update / start script.
+#
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+REXCTL="/usr/local/emhttp/plugins/rex/rexctl.sh"
+PLUGIN_DIR="/boot/config/plugins/rex"
+
+log() { echo "[rex] $*"; }
+
+# Permanent failure only for an unsupported CPU (quarantining is correct there).
+case "$(uname -m)" in
+  x86_64)        ;;
+  aarch64|arm64) ;;
+  *) log "ERROR: unsupported CPU architecture: $(uname -m)"; exit 1 ;;
+esac
+
+mkdir -p "$PLUGIN_DIR" 2>/dev/null
+
+if [ ! -x "$REXCTL" ]; then
+  log "ERROR: $REXCTL is missing - re-install the plugin from the Plugins page"
+  exit 0
+fi
+chmod 0755 "$REXCTL" 2>/dev/null
+
+"$REXCTL" conf-defaults
+
+log "ensuring the rex binary (version manager) ..."
+if ! "$REXCTL" ensure-binary; then
+  log "WARNING: could not ensure the rex binary (see above); the server may not start"
+fi
+
+# Root runtime dir: the personal-server socket must live where SSH logins look
+# for it (pam_elogind exports XDG_RUNTIME_DIR=/run/user/0), and linger keeps
+# the directory alive across logouts.
+mkdir -p /run/user/0
+chown root:root /run/user/0 2>/dev/null
+chmod 0700 /run/user/0
+loginctl enable-linger root >/dev/null 2>&1 || true
+
+"$REXCTL" start boot
+
+log "done"
+exit 0
+]]>
+</INLINE>
+</FILE>
+
+<!-- ====================================================================
+     Uninstall script.
+     ==================================================================== -->
+<FILE Run="/bin/bash" Method="remove">
+<INLINE><![CDATA[#!/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+export XDG_RUNTIME_DIR=/run/user/0
+echo "[rex] stopping server ..."
+/usr/local/bin/rex server stop >/dev/null 2>&1 || true
+pkill -f 'rexctl.sh _deferred-start' >/dev/null 2>&1 || true
+rm -f /usr/local/bin/rex
+rm -rf /usr/local/emhttp/plugins/rex
+rm -rf /boot/config/plugins/rex
+echo "[rex] removed"
+exit 0
+]]>
+</INLINE>
+</FILE>
+
+</PLUGIN>
